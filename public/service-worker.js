@@ -1,4 +1,4 @@
-const CACHE_NAME = 'financas-pwa-v5.19';
+const CACHE_NAME = 'financas-pwa-v5.20';
 
 const FILES_TO_CACHE = [
   '/index.html',

@@ -1393,7 +1393,10 @@ app.post('/api/santander-webhook', express.text({ type: 'text/*' }), async (req,
             { sort: { date: -1 } }
         );
         if (anterior) {
-            classificacao = { description: anterior.description, category: anterior.category };
+            // A compra anterior pode ter virado parcela ("Amazon Brasil (1/6)"): o sufixo "(n/N)" não pode
+            // ser herdado, senão toda compra nova nesse estabelecimento parece parcelada e não dá pra parcelar.
+            const descricaoLimpa = String(anterior.description || '').replace(/\s*\(\d+\/\d+\)\s*$/, '').trim();
+            classificacao = { description: descricaoLimpa || dados.estabelecimento, category: anterior.category };
         } else {
             classificacao = await classificarGastoSantander(dados.estabelecimento, await listarCategorias());
         }

@@ -344,6 +344,20 @@ let indFilteredCache = []; // dados já filtrados por Dono/Categoria (os selects
 let filtroCategoriaIndClique = null; // categoria selecionada ao clicar numa fatia do gráfico (aba Individual) — assim como na aba Geral, isso filtra só o extrato de baixo, sem mexer no gráfico/tabela de categorias
 
 // Abrir Modal e preencher os dados atuais
+// Gasto aberto no modal de edição (usado pra decidir se o campo "Parcelar" aparece)
+let indEditItem = null;
+
+// Mostra o campo "Parcelar em" só se o gasto NÃO é parcela. Reavalia a cada letra da descrição: se o
+// "(1/6)" for apagado da descrição, o gasto deixa de parecer parcelado e dá pra parcelar na mesma edição.
+function atualizarCampoParcelas() {
+    const campo = document.getElementById('edit-ind-installments-wrap');
+    if (!campo || !indEditItem) return;
+    const descricao = document.getElementById('edit-ind-desc').value;
+    const jaEParcela = (indEditItem.parcelaTotal > 1) || /\(\d+\/\d+\)\s*$/.test(descricao);
+    campo.classList.toggle('hidden', jaEParcela);
+    if (jaEParcela) document.getElementById('edit-ind-installments').value = 1;
+}
+
 function openEditInd(id) {
     const item = indDataCache.find(i => i._id === id);
     if (!item) return;
@@ -363,9 +377,9 @@ function openEditInd(id) {
     document.getElementById('edit-ind-date').value = dateObj.toISOString().split('T')[0];
 
     // "Parcelar": só faz sentido num gasto que ainda não é parcela de uma compra parcelada
-    const campoParcelas = document.getElementById('edit-ind-installments-wrap');
+    indEditItem = item;
     document.getElementById('edit-ind-installments').value = 1;
-    if (campoParcelas) campoParcelas.classList.toggle('hidden', ehGastoParcelado(item));
+    atualizarCampoParcelas();
 
     document.getElementById('modal-edit-ind').classList.remove('hidden');
 }
