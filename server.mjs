@@ -23,7 +23,30 @@ let appSettingsCollection;
 // --- CLAUDE API (chat da aba Individual) ---
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const CLAUDE_MODEL = 'claude-haiku-4-5-20251001';
-const CATEGORIAS_VALIDAS = ['Lazer', 'Alimentação', 'Transporte', 'Saúde', 'Trabalho', 'Outros'];
+const CATEGORIAS_VALIDAS = ['Lazer', 'Alimentação', 'Mercado', 'Transporte', 'Carro', 'Saúde', 'Beleza', 'Compras online', 'Compras', 'Assinaturas', 'Educação', 'Trabalho', 'Outros'];
+
+// Regras fixas por estabelecimento (confirmadas pela usuária ou óbvias). Têm prioridade sobre a IA e sobre
+// a categoria herdada de compras antigas. Ordem importa: vale a primeira que casar.
+// O texto é comparado já sem acento e em minúsculas.
+const REGRAS_CATEGORIA = [
+    [/mercado\s*livre|amazon|shopee|aliexpress|shein|magalu|magazine luiza/, 'Compras online'],
+    [/\bsonda\b|carrefour|sam'?s club|supermercado|atacad[aã]o|assai|pao de acucar|extra hiper/, 'Mercado'],
+    [/^antonio\b|^juliana\b|oxxo|zafajuli|^ifd\b|ifood|minuto pa[og]|99\s?food|keeta|rappi/, 'Alimentação'],
+    [/central plaza/, 'Lazer'],
+    [/\bmege\b/, 'Educação'],
+    [/hbom|\bhbo\b|paramount|netflix|spotify|youtube|adobe|total\s?pass|google claude|disney|prime video/, 'Assinaturas'],
+    [/boticario/, 'Beleza'],
+    [/pare bem/, 'Transporte'],
+    [/^cea\b/, 'Compras'],
+];
+function categoriaPorRegra(texto) {
+    const t = normalizarCategoria(texto).replace(/\s+/g, ' ');
+    if (!t) return null;
+    for (const [regex, categoria] of REGRAS_CATEGORIA) {
+        if (regex.test(t)) return categoria;
+    }
+    return null;
+}
 
 // Normaliza um nome de categoria pra comparação (minúsculo, sem acento, sem espaços nas pontas)
 // evitando duplicatas tipo "Bebida" / "bebida" / "Bebidas ".
@@ -923,6 +946,35 @@ app.put('/api/individual/:id', async (req, res) => {
 });
 
 // Divide um gasto lançado como TOTAL em N parcelas mensais (o gasto atual vira a 1/N).
+// Reaplica as regras fixas de categoria (REGRAS_CATEGORIA) nos gastos já lançados.
+// Body: { ano, mes } (mês de referência) ou { todos: true }. Com { simular: true } só mostra o que mudaria.
+// Só mexe em gastos cuja descrição casa com uma regra e cuja categoria atual é diferente da da regra.
+app.post('/api/individual/reclassificar', async (req, res) => {
+    if (!individualCollection) return res.status(503).json({ error: "Servidor indisponível: Conexão DB falhou." });
+    try {
+        const { ano, mes, todos, simular } = req.body || {};
+        const filtro = {};
+        if (!todos) {
+            const a = parseInt(ano), m = parseInt(mes);
+            if (!(a > 2000) || !(m >= 1 && m <= 12)) return res.status(400).json({ error: "Informe ano e mes (ou todos: true)." });
+            filtro.anoReferencia = a;
+            filtro.mesReferencia = m;
+        }
+        const docs = await individualCollection.find(filtro).toArray();
+        const alterados = [];
+        for (const d of docs) {
+            const nova = categoriaPorRegra(d.description) || categoriaPorRegra(d.estabelecimentoOriginal);
+            if (!nova || normalizarCategoria(nova) === normalizarCategoria(d.category)) continue;
+            alterados.push({ _id: d._id, description: d.description, de: d.category, para: nova, value: d.value });
+            if (!simular) await individualCollection.updateOne({ _id: d._id }, { $set: { category: nova } });
+        }
+        res.json({ simulado: !!simular, analisados: docs.length, alterados: alterados.length, itens: alterados.map(({ _id, ...r }) => r) });
+    } catch (error) {
+        console.error("Erro ao reclassificar gastos:", error);
+        res.status(500).json({ error: "Erro ao reclassificar gastos." });
+    }
+});
+
 app.post('/api/individual/:id/parcelar', async (req, res) => {
     try {
         const parcelas = parseInt(req.body.parcelas);
@@ -1252,7 +1304,7 @@ function parseNotificacaoSantander(texto) {
     // Valor no formato brasileiro: "17,99" ou "1.234,50" (sempre com 2 casas decimais após a vírgula)
     // O status no final (", aprovada.") é opcional, porque em alguns formatos ele aparece
     // antes de "no cartão final" em vez de no fim da frase.
-    const regex = /cart[ãa]o final\s*(\d{3,4}).*?R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2}).*?em\s*(\d{2}\/\d{2}\/\d{2,4}).*?[àa]s\s*(\d{2}:\d{2}).*?em\s+(.+?)(?:,\s*(aprovada|cancelada|negada))?\s*\.?\s*$/is;
+    const regex = /cart[ãa]o final\s*(\d{3,4}).*?R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2}).*?em\s*(\d{2}\/\d{2}\/\d{2,4}).*?[àa]s\s*(\d{2}:\d{2}).*?em\s+(.+?)(?:,\s*(aprovada|cancelada|negada|estornada))?\s*\.?\s*$/is;
     const match = texto.match(regex);
     if (!match) return null;
 
@@ -1262,18 +1314,20 @@ function parseNotificacaoSantander(texto) {
     // (cobre "Compra internacional aprovada no cartão...").
     let status = statusFinal;
     if (!status) {
-        const statusMatch = texto.match(/\b(aprovada|cancelada|negada)\b/i);
+        const statusMatch = texto.match(/\b(aprovada|cancelada|negada|estornada)\b/i);
         status = statusMatch ? statusMatch[1] : null;
     }
     if (!status) return null;
 
+    status = status.toLowerCase();
+    if (status === 'estornada') status = 'cancelada';
     return {
         cartaoFinal,
         valor: valorStr,
         data: dataStr,
         hora,
         estabelecimento: estabelecimento.trim(),
-        status: status.toLowerCase(),
+        status,
     };
 }
 
@@ -1281,7 +1335,7 @@ function parseNotificacaoSantander(texto) {
 // (2) escolher a categoria, preferindo uma das já existentes. Se a API falhar ou demorar,
 // o gasto é lançado mesmo assim, com o nome original e categoria "Outros".
 async function classificarGastoSantander(estabelecimento, categoriasExistentes) {
-    const fallback = { description: estabelecimento, category: 'Outros' };
+    const fallback = { description: estabelecimento, category: categoriaPorRegra(estabelecimento) || 'Outros' };
     if (!process.env.ANTHROPIC_API_KEY) return fallback;
 
     try {
@@ -1290,7 +1344,8 @@ async function classificarGastoSantander(estabelecimento, categoriasExistentes) 
             max_tokens: 150,
             system: `Você classifica compras de cartão de crédito de um casal brasileiro a partir do nome do estabelecimento como aparece na notificação do banco (geralmente sujo, em maiúsculas ou truncado).
 Categorias já existentes (use uma destas sempre que fizer sentido): ${categoriasExistentes.join(', ')}.
-Se nenhuma servir, invente uma categoria nova, curta e em Title Case (ex: "Pet", "Assinaturas"), sem criar sinônimo de uma existente. Se realmente não der pra saber, use "Outros".
+Se nenhuma servir, invente uma categoria nova, curta e em Title Case (ex: "Pet"), sem criar sinônimo de uma existente. Se realmente não der pra saber, use "Outros", mas tente de verdade antes: "Outros" deve ser raro.
+Dicas: "Mercado" = supermercados e atacarejos (Carrefour, Sonda, Sam's Club, Assaí, Pão de Açúcar). "Alimentação" = restaurantes, padarias, lanchonetes, cafés, sorveterias, delivery e apps de comida (iFood aparece como "IFD", 99Food, Keeta, Rappi) e conveniência (OXXO). "Compras online" = Amazon, Mercado Livre, Shopee e similares. "Compras" = lojas físicas de roupa, calçado, papelaria e variedades. "Assinaturas" = streaming, apps e serviços recorrentes (HBO, Paramount, YouTube, Adobe, Total Pass, IA). "Carro" = posto, estacionamento de longa duração, lava-rápido, oficina, seguro. "Transporte" = Uber, 99, ônibus, metrô, pedágio e estacionamento avulso. "Beleza" = salão, cosméticos, perfumaria, tatuagem. "Saúde" = farmácia, exames, academia, consultas. "Educação" = cursos e escolas. "Lazer" = cinema, shoppings, parques, jogos, passeios.
 Responda SOMENTE com um JSON, sem texto em volta: {"description": "<nome limpo e legível do estabelecimento, no máximo 40 caracteres>", "category": "<categoria>"}`,
             messages: [{ role: 'user', content: estabelecimento }],
         }, { timeout: 15000 });
@@ -1298,11 +1353,45 @@ Responda SOMENTE com um JSON, sem texto em volta: {"description": "<nome limpo e
         const textoResposta = resposta.content.filter(b => b.type === 'text').map(b => b.text).join('');
         const json = JSON.parse(textoResposta.match(/\{[\s\S]*\}/)[0]);
         const description = String(json.description || '').trim().slice(0, 60) || estabelecimento;
-        return { description, category: resolverCategoria(json.category, categoriasExistentes) };
+        return { description, category: categoriaPorRegra(estabelecimento) || categoriaPorRegra(description) || resolverCategoria(json.category, categoriasExistentes) };
     } catch (error) {
         console.warn('Santander: falha ao classificar com Claude, usando fallback:', error.message);
         return fallback;
     }
+}
+
+// Acha o gasto lançado pela notificação "aprovada" que corresponde a uma notificação "cancelada".
+// 1) Chave exata (cartão|valor|dia|hora|estabelecimento). 2) Se não achar — o banco às vezes manda o nome do
+// estabelecimento ou a hora levemente diferentes no cancelamento — procura no mesmo cartão, num intervalo de
+// +-3 dias, pelo mesmo valor (ou, se o valor foi editado, pelo mesmo dia/hora), escolhendo o mais parecido.
+async function localizarCompraParaCancelar({ cartaoFinal, valorNumerico, dataCompraReal, hora, estabNormalizado, chaveCompra }) {
+    const exato = await individualCollection.findOne({ origem: SANTANDER_ORIGEM, chaveCompra });
+    if (exato) return exato;
+
+    const janela = 3 * 24 * 3600 * 1000;
+    const candidatos = await individualCollection.find({
+        origem: SANTANDER_ORIGEM,
+        cartaoFinal,
+        dataCompra: { $gte: new Date(dataCompraReal.getTime() - janela), $lte: new Date(dataCompraReal.getTime() + janela) },
+    }).toArray();
+
+    const tokens = (t) => new Set(String(t || '').split(/[^a-z0-9]+/).filter(x => x.length >= 3));
+    const tokensCancel = tokens(estabNormalizado);
+    let melhor = null;
+    for (const c of candidatos) {
+        const mesmoValor = Math.abs((c.value || 0) - valorNumerico) < 0.011;
+        const mesmoMinuto = c.horaCompra === hora && new Date(c.dataCompra).getTime() === dataCompraReal.getTime();
+        if (!mesmoValor && !mesmoMinuto) continue;
+        const tc = tokens(normalizarCategoria(c.estabelecimentoOriginal));
+        const emComum = [...tokensCancel].filter(t => tc.has(t)).length;
+        const parecido = (normalizarCategoria(c.estabelecimentoOriginal) || '').slice(0, 6) === estabNormalizado.slice(0, 6);
+        const pontos = (mesmoValor ? 2 : 0) + (mesmoMinuto ? 3 : 0) + emComum + (parecido ? 1 : 0);
+        const distancia = Math.abs(new Date(c.dataCompra).getTime() - dataCompraReal.getTime());
+        if (!melhor || pontos > melhor.pontos || (pontos === melhor.pontos && distancia < melhor.distancia)) {
+            melhor = { doc: c, pontos, distancia };
+        }
+    }
+    return melhor ? melhor.doc : null;
 }
 
 app.post('/api/santander-webhook', express.text({ type: 'text/*' }), async (req, res) => {
@@ -1361,13 +1450,13 @@ app.post('/api/santander-webhook', express.text({ type: 'text/*' }), async (req,
 
         // ---------- CANCELAMENTO ----------
         if (dados.status === 'cancelada') {
-            const gasto = await individualCollection.findOne({ origem: SANTANDER_ORIGEM, chaveCompra });
+            const gasto = await localizarCompraParaCancelar({ cartaoFinal: dados.cartaoFinal, valorNumerico, dataCompraReal, hora: dados.hora, estabNormalizado, chaveCompra });
             if (!gasto) {
                 // A aprovada pode ainda não ter chegado (notificações fora de ordem): deixa um marcador
                 // pra, quando ela chegar, não ser lançada.
                 await appSettingsCollection.updateOne(
                     { _id: idMarcadorCancelamento },
-                    { $set: { criadoEm: new Date() } },
+                    { $set: { criadoEm: new Date(), texto: textoCompleto, cartaoFinal: dados.cartaoFinal, valor: valorNumerico, dataCompra: dataCompraReal } },
                     { upsert: true }
                 );
                 console.warn("Santander: cancelamento sem compra aprovada correspondente:", textoCompleto);
@@ -1404,11 +1493,12 @@ app.post('/api/santander-webhook', express.text({ type: 'text/*' }), async (req,
             { origem: SANTANDER_ORIGEM, estabelecimentoOriginal: dados.estabelecimento },
             { sort: { date: -1 } }
         );
-        if (anterior) {
+        const categoriaRegra = categoriaPorRegra(dados.estabelecimento);
+        if (anterior && anterior.category !== 'Outros') {
             // A compra anterior pode ter virado parcela ("Amazon Brasil (1/6)"): o sufixo "(n/N)" não pode
             // ser herdado, senão toda compra nova nesse estabelecimento parece parcelada e não dá pra parcelar.
             const descricaoLimpa = String(anterior.description || '').replace(/\s*\(\d+\/\d+\)\s*$/, '').trim();
-            classificacao = { description: descricaoLimpa || dados.estabelecimento, category: anterior.category };
+            classificacao = { description: descricaoLimpa || dados.estabelecimento, category: categoriaRegra || anterior.category };
         } else {
             classificacao = await classificarGastoSantander(dados.estabelecimento, await listarCategorias());
         }
@@ -1657,7 +1747,7 @@ app.post('/api/chat/message', async (req, res) => {
                 if (toolUse.name === 'registrar_gasto') {
                     const { description, value, category } = toolUse.input;
                     const owner = OWNERS_VALIDOS.includes(toolUse.input.owner) ? toolUse.input.owner : ownerPadrao;
-                    const categoriaFinal = resolverCategoria(category, categoriasDaSessao);
+                    const categoriaFinal = categoriaPorRegra(description) || resolverCategoria(category, categoriasDaSessao);
                     if (!categoriasDaSessao.some(c => normalizarCategoria(c) === normalizarCategoria(categoriaFinal))) {
                         categoriasDaSessao.push(categoriaFinal);
                     }
@@ -1690,7 +1780,7 @@ app.post('/api/chat/message', async (req, res) => {
                     const installments = Math.max(1, parseInt(toolUse.input.installments) || 1);
                     const installmentValue = Math.abs(parseFloat(toolUse.input.installmentValue));
                     const owner = OWNERS_VALIDOS.includes(toolUse.input.owner) ? toolUse.input.owner : ownerPadrao;
-                    const categoriaFinal = resolverCategoria(category, categoriasDaSessao);
+                    const categoriaFinal = categoriaPorRegra(description) || resolverCategoria(category, categoriasDaSessao);
                     if (!categoriasDaSessao.some(c => normalizarCategoria(c) === normalizarCategoria(categoriaFinal))) {
                         categoriasDaSessao.push(categoriaFinal);
                     }

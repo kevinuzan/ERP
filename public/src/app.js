@@ -1844,6 +1844,34 @@ async function baixarPdfRelatorio(cfg, nomeArquivo) {
     }
 }
 
+async function reclassificarMesIndividual() {
+    const ano = indCurrentDate.getFullYear();
+    const mes = indCurrentDate.getMonth() + 1;
+    const nomeMes = `${MESES_PDF[mes - 1]} de ${ano}`;
+    const post = (extra) => fetch('/api/individual/reclassificar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ano, mes, ...extra }),
+    }).then(r => r.json().then(j => { if (!r.ok) throw new Error(j.error || 'Erro'); return j; }));
+    try {
+        const previa = await post({ simular: true });
+        if (!previa.alterados) {
+            showNotification('Nada para reclassificar em ' + nomeMes + '.');
+            return;
+        }
+        const exemplos = previa.itens.slice(0, 8).map(i => `• ${i.description}: ${i.de} → ${i.para}`).join('\n');
+        const mais = previa.alterados > 8 ? `\n... e mais ${previa.alterados - 8}` : '';
+        if (!confirm(`Reclassificar ${previa.alterados} gasto(s) de ${nomeMes}?\n\n${exemplos}${mais}`)) return;
+        const r = await post({});
+        showNotification(`${r.alterados} gasto(s) reclassificado(s).`);
+        await sincronizarCategorias();
+        loadIndividualData();
+    } catch (e) {
+        console.error('Erro ao reclassificar:', e);
+        showNotification('Não consegui reclassificar agora. Tente de novo.', true);
+    }
+}
+
 function exportarPdfIndividual() {
     const ano = indCurrentDate.getFullYear();
     const mes = indCurrentDate.getMonth() + 1;
