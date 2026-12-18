@@ -1632,6 +1632,237 @@ async function ativarProximoMes() {
 }
 
 /* ==========================================================
+   PDF DO MÊS (aba Individual e aba Geral)
+   Gerado no próprio navegador com jsPDF + AutoTable, carregados da CDN só quando
+   o botão é clicado (precisa de internet na primeira vez que usar).
+   ========================================================== */
+const PDF_LIBS = [
+    'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
+    'https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js',
+];
+const MESES_PDF = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+    'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
+
+function carregarScriptExterno(src) {
+    return new Promise((resolve, reject) => {
+        if (document.querySelector(`script[src="${src}"]`)) return resolve();
+        const s = document.createElement('script');
+        s.src = src;
+        s.onload = resolve;
+        s.onerror = () => reject(new Error(`Não consegui carregar ${src}`));
+        document.head.appendChild(s);
+    });
+}
+
+async function carregarBibliotecasPdf() {
+    if (window.jspdf && window.jspdf.jsPDF) {
+        const teste = new window.jspdf.jsPDF();
+        if (typeof teste.autoTable === 'function') return window.jspdf.jsPDF;
+    }
+    for (const src of PDF_LIBS) await carregarScriptExterno(src); // em ordem: o plugin precisa do jsPDF
+    return window.jspdf.jsPDF;
+}
+
+// Monta o PDF (A4, retrato) a partir de um relatório já calculado:
+// cfg = { titulo, subtitulo, resumo: [[rótulo, valor]], categorias: [[nome, valor, %]],
+//         tituloCategorias, colunas: [...], linhas: [[...]], colunasDireita: [índices], rodapeTabela: [...] }
+function montarPdfRelatorio(JsPDF, cfg) {
+    const doc = new JsPDF({ unit: 'mm', format: 'a4' });
+    const larguraPagina = doc.internal.pageSize.getWidth();
+    const margem = 14;
+    const azul = [37, 99, 235];
+    const cinza = [107, 114, 128];
+
+    // Cabeçalho
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(18);
+    doc.setTextColor(31, 41, 55);
+    doc.text(cfg.titulo, margem, 18);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(11);
+    doc.setTextColor(...cinza);
+    doc.text(cfg.subtitulo, margem, 25);
+    doc.setDrawColor(...azul);
+    doc.setLineWidth(0.6);
+    doc.line(margem, 28, larguraPagina - margem, 28);
+
+    // Resumo (rótulo / valor)
+    doc.autoTable({
+        startY: 33,
+        body: cfg.resumo,
+        theme: 'plain',
+        styles: { fontSize: 10, cellPadding: 1.2, textColor: [31, 41, 55] },
+        columnStyles: { 0: { fontStyle: 'bold', cellWidth: 55 }, 1: { halign: 'left' } },
+        margin: { left: margem, right: margem },
+    });
+
+    // Por categoria
+    if (cfg.categorias && cfg.categorias.length) {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(11);
+        doc.setTextColor(31, 41, 55);
+        const y = doc.lastAutoTable.finalY + 8;
+        doc.text(cfg.tituloCategorias || 'Por categoria', margem, y);
+        doc.autoTable({
+            startY: y + 2,
+            head: [['Categoria', { content: 'Total', styles: { halign: 'right' } }, { content: '%', styles: { halign: 'right' } }]],
+            body: cfg.categorias,
+            theme: 'striped',
+            headStyles: { fillColor: azul, fontSize: 9 },
+            styles: { fontSize: 9, cellPadding: 1.8 },
+            columnStyles: { 1: { halign: 'right' }, 2: { halign: 'right', cellWidth: 20 } },
+            margin: { left: margem, right: margem },
+        });
+    }
+
+    // Lançamentos
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(31, 41, 55);
+    const yLanc = doc.lastAutoTable.finalY + 8;
+    // Evita o título ficar sozinho no pé da página
+    if (yLanc > doc.internal.pageSize.getHeight() - 35) doc.addPage();
+    const yTitulo = (yLanc > doc.internal.pageSize.getHeight() - 35) ? 18 : yLanc;
+    doc.text('Lançamentos', margem, yTitulo);
+
+    const estilosColunas = {};
+    const direita = cfg.colunasDireita || [];
+    direita.forEach(i => { estilosColunas[i] = { halign: 'right' }; });
+    // Cabeçalho e rodapé não herdam o alinhamento da coluna: precisa ser dito célula a célula
+    const alinhar = (linha) => linha.map((c, i) => direita.includes(i) ? { content: c, styles: { halign: 'right' } } : c);
+    doc.autoTable({
+        startY: yTitulo + 2,
+        head: [alinhar(cfg.colunas)],
+        body: cfg.linhas.length ? cfg.linhas : [[{ content: 'Nenhum lançamento neste mês.', colSpan: cfg.colunas.length, styles: { halign: 'center' } }]],
+        foot: cfg.rodapeTabela ? [alinhar(cfg.rodapeTabela)] : undefined,
+        showFoot: 'lastPage',
+        theme: 'striped',
+        headStyles: { fillColor: azul, fontSize: 9 },
+        footStyles: { fillColor: [31, 41, 55], textColor: 255, fontSize: 9 },
+        styles: { fontSize: 8.5, cellPadding: 1.8, overflow: 'linebreak' },
+        columnStyles: estilosColunas,
+        margin: { left: margem, right: margem, bottom: 16 },
+    });
+
+    // Rodapé de todas as páginas
+    const total = doc.internal.getNumberOfPages();
+    const agora = new Date().toLocaleString('pt-BR');
+    for (let p = 1; p <= total; p++) {
+        doc.setPage(p);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(8);
+        doc.setTextColor(...cinza);
+        const altura = doc.internal.pageSize.getHeight();
+        doc.text(`Gerado em ${agora}`, margem, altura - 8);
+        doc.text(`Página ${p} de ${total}`, larguraPagina - margem, altura - 8, { align: 'right' });
+    }
+    return doc;
+}
+
+// Soma por categoria, do maior pro menor, já formatado: [[nome, "R$ ...", "12,3%"]]
+function agruparPorCategoriaPdf(itens) {
+    const mapa = {};
+    let total = 0;
+    itens.forEach(i => {
+        const cat = i.category || 'Outros';
+        mapa[cat] = (mapa[cat] || 0) + i.value;
+        total += i.value;
+    });
+    return Object.entries(mapa)
+        .sort((a, b) => b[1] - a[1])
+        .map(([cat, v]) => [cat, formatCurrency(v), total > 0 ? `${(v / total * 100).toFixed(1).replace('.', ',')}%` : '-']);
+}
+
+function relatorioIndividualPdf(itens, ano, mes) {
+    const ordenados = [...itens].sort((a, b) => new Date(a.dataCompra || a.date) - new Date(b.dataCompra || b.date));
+    const total = ordenados.reduce((s, i) => s + i.value, 0);
+    const porDono = {};
+    ordenados.forEach(i => { porDono[i.owner] = (porDono[i.owner] || 0) + i.value; });
+    const resumo = [['Total do mês', formatCurrency(total)]];
+    ['Any', 'Kevin', 'Conjunto'].forEach(d => resumo.push([d, formatCurrency(porDono[d] || 0)]));
+    Object.keys(porDono).filter(d => !['Any', 'Kevin', 'Conjunto'].includes(d))
+        .forEach(d => resumo.push([d, formatCurrency(porDono[d])]));
+    resumo.push(['Lançamentos', String(ordenados.length)]);
+    return {
+        titulo: 'Gastos individuais',
+        subtitulo: `${MESES_PDF[mes - 1]} de ${ano}`,
+        resumo,
+        tituloCategorias: 'Por categoria',
+        categorias: agruparPorCategoriaPdf(ordenados),
+        colunas: ['Data', 'Descrição', 'Categoria', 'Dono', 'Valor'],
+        linhas: ordenados.map(i => [
+            new Date(i.dataCompra || i.date).toLocaleDateString('pt-BR', { timeZone: 'UTC' }),
+            i.description || '',
+            i.category || 'Outros',
+            i.owner || '',
+            formatCurrency(i.value),
+        ]),
+        colunasDireita: [4],
+        rodapeTabela: ['', 'Total', '', '', formatCurrency(total)],
+    };
+}
+
+function relatorioGeralPdf(transacoes, ano, mes) {
+    const ordenadas = [...transacoes].sort((a, b) => new Date(a.date) - new Date(b.date));
+    const receitas = ordenadas.filter(t => t.type === 'RECEITA');
+    const despesas = ordenadas.filter(t => t.type !== 'RECEITA');
+    const totalReceitas = receitas.reduce((s, t) => s + t.value, 0);
+    const totalDespesas = despesas.reduce((s, t) => s + t.value, 0);
+    const saldo = totalReceitas - totalDespesas;
+    return {
+        titulo: 'Extrato do mês (Geral)',
+        subtitulo: `${MESES_PDF[mes - 1]} de ${ano}`,
+        resumo: [
+            ['Receitas', formatCurrency(totalReceitas)],
+            ['Despesas', formatCurrency(totalDespesas)],
+            [saldo >= 0 ? 'Sobra' : 'Déficit', formatCurrency(Math.abs(saldo))],
+            ['Lançamentos', String(ordenadas.length)],
+        ],
+        tituloCategorias: 'Despesas por categoria',
+        categorias: agruparPorCategoriaPdf(despesas),
+        colunas: ['Data', 'Descrição', 'Categoria', 'Tipo', 'Valor'],
+        linhas: ordenadas.map(t => [
+            new Date(t.date).toLocaleDateString('pt-BR', { timeZone: 'UTC' }),
+            (t.description || '') + (t.isRecurrent ? ' (recorrente)' : ''),
+            t.category || 'Outros',
+            t.type === 'RECEITA' ? 'Receita' : 'Despesa',
+            (t.type === 'RECEITA' ? '+ ' : '- ') + formatCurrency(t.value),
+        ]),
+        colunasDireita: [4],
+        rodapeTabela: ['', saldo >= 0 ? 'Sobra do mês' : 'Déficit do mês', '', '', formatCurrency(saldo)],
+    };
+}
+
+async function baixarPdfRelatorio(cfg, nomeArquivo) {
+    showNotification('Gerando PDF...');
+    try {
+        const JsPDF = await carregarBibliotecasPdf();
+        montarPdfRelatorio(JsPDF, cfg).save(nomeArquivo);
+    } catch (e) {
+        console.error('Erro ao gerar PDF:', e);
+        showNotification('Não consegui gerar o PDF. Confira a conexão com a internet e tente de novo.', true);
+    }
+}
+
+function exportarPdfIndividual() {
+    const ano = indCurrentDate.getFullYear();
+    const mes = indCurrentDate.getMonth() + 1;
+    baixarPdfRelatorio(
+        relatorioIndividualPdf(indDataCache, ano, mes),
+        `gastos-individuais-${ano}-${String(mes).padStart(2, '0')}.pdf`
+    );
+}
+
+function exportarPdfGeral() {
+    const ano = currentDisplayDate.getFullYear();
+    const mes = currentDisplayDate.getMonth() + 1;
+    baixarPdfRelatorio(
+        relatorioGeralPdf(ultimasTransacoesGeral, ano, mes),
+        `extrato-geral-${ano}-${String(mes).padStart(2, '0')}.pdf`
+    );
+}
+
+/* ==========================================================
    CHAT DE GASTOS (Claude API)
    ========================================================== */
 const CHAT_OWNER_KEY = 'chatOwner';

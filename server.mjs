@@ -391,9 +391,10 @@ async function replicateRecurringTransactions(year, month) {
             }
 
             // 💡 CHECAGEM DE EXISTÊNCIA: Pré-busca de todas as réplicas existentes no mês alvo.
+            // Conta TAMBÉM as réplicas que o usuário editou para "não recorrente" (elas mantêm o vínculo com
+            // o modelo): o mês já está ocupado por elas, então não deve ser gerada uma cópia nova do modelo.
             const existingReplicas = await transactionsCollection.find({
                 date: { $gte: targetStartDate, $lt: targetEndDate },
-                isRecurrent: true,
                 replicatedFromId: { $exists: true }
             }).project({ replicatedFromId: 1 }).toArray();
 
@@ -406,6 +407,17 @@ async function replicateRecurringTransactions(year, month) {
 
                 // CHECAGEM RÁPIDA: Se o ID do modelo ROOT já está na lista de réplicas, pule.
                 if (existingRootIds.has(model._id.toString())) {
+                    continue;
+                }
+
+                // Recorrência encerrada: o usuário excluiu a cobrança nesse mês, então a série acaba ali
+                // (sem isso, a cobrança excluída era gerada de novo na próxima vez que o mês era aberto).
+                if (model.recorrenciaEncerradaEm && targetStartDate >= model.recorrenciaEncerradaEm) {
+                    continue;
+                }
+                // Mês avulso excluído: o usuário apagou a versão editada ("não recorrente") deste mês e a série
+                // continua nos outros meses, então só este mês é pulado.
+                if ((model.mesesIgnorados || []).some(d => new Date(d).getTime() === targetStartDate.getTime())) {
                     continue;
                 }
 
@@ -1898,6 +1910,7 @@ app.put('/api/transactions/:id', async (req, res) => {
                 // 2.2. Deleta TODAS as réplicas futuras (do próximo mês em diante)
                 const deleteResult = await transactionsCollection.deleteMany({
                     replicatedFromId: rootId,
+                    isRecurrent: true, // réplicas que o usuário editou para "avulsas" são preservadas
                     date: { $gt: utcDate } // Deleta estritamente futuras
                 });
                 console.log(`[Recorrência - Edição] Deletadas ${deleteResult.deletedCount} réplicas futuras que apontavam para o ROOT antigo.`);
@@ -1913,6 +1926,7 @@ app.put('/api/transactions/:id', async (req, res) => {
 
                 const deleteResult = await transactionsCollection.deleteMany({
                     replicatedFromId: oldTransaction._id,
+                    isRecurrent: true,
                     date: { $gte: nextMonth }
                 });
                 console.log(`[Recorrência - Edição] Deletadas ${deleteResult.deletedCount} réplicas futuras do ROOT original.`);
@@ -1920,15 +1934,16 @@ app.put('/api/transactions/:id', async (req, res) => {
 
         } else {
             // Se isRecurrent se tornou FALSE: o usuário está editando só ESTE lançamento (ex:
-            // "esse mês meu salário veio mais alto"), não mexendo na recorrência em si. Desvincula
-            // só este documento da série (vira um lançamento avulso daqui pra frente) SEM apagar
-            // os meses futuros que já existiam — antes isso deletava tudo que vinha depois, que é
-            // exatamente o comportamento que não queremos. Pra realmente encerrar/alterar a série a
-            // partir de um mês, o jeito é marcar "recorrente" na edição (ver o bloco acima).
-            if (oldTransaction.isRecurrent) {
-                unsetFields.replicatedFromId = "";
+            // "esse mês meu salário veio mais alto"), não mexendo na recorrência em si. Os meses
+            // futuros que já existiam são mantidos.
+            if (oldTransaction.replicatedFromId) {
+                // Era uma réplica: MANTÉM o vínculo com o modelo (replicatedFromId). É ele que marca este mês
+                // como "já preenchido" pra recorrência. Antes o vínculo era removido, o mês ficava "vazio" e
+                // a cobrança original era gerada de novo ao reabrir o mês: uma linha duplicada, que ao ser
+                // excluída voltava a ser gerada.
+            } else if (oldTransaction.isRecurrent) {
+                // Era o modelo (ROOT) original: vira avulso e deixa de gerar novos meses.
                 unsetFields.isSuperseded = "";
-                delete updatedFields.replicatedFromId;
                 delete updatedFields.isSuperseded;
             }
         }
@@ -1995,7 +2010,7 @@ app.delete('/api/transactions/:id', async (req, res) => {
 
             const deleteFutureResult = await transactionsCollection.deleteMany({
                 $or: [
-                    { replicatedFromId: rootId, date: { $gte: nextMonth } },
+                    { replicatedFromId: rootId, isRecurrent: true, date: { $gte: nextMonth } },
                     { _id: rootId, date: { $gte: nextMonth } } // Cobre o caso do ROOT ser deletado
                 ]
             });
@@ -2004,12 +2019,28 @@ app.delete('/api/transactions/:id', async (req, res) => {
             console.log(`[Recorrência - Exclusão] Deletadas ${deletedFutureCount} réplicas futuras para o ROOT: ${rootId}`);
 
             // 💡 NOVO: Se o item deletado for uma réplica, o ROOT original deve ser reativado
+            // e a recorrência ENCERRADA a partir do mês excluído. Sem esse marcador, o modelo continuava
+            // ativo e gerava a cobrança excluída de novo na próxima vez que o mês fosse aberto.
             if (transaction.replicatedFromId) {
+                const inicioDoMes = new Date(Date.UTC(transaction.date.getUTCFullYear(), transaction.date.getUTCMonth(), 1));
                 await transactionsCollection.updateOne(
                     { _id: transaction.replicatedFromId },
-                    { $unset: { isSuperseded: "" } } // Remove a flag
+                    {
+                        $unset: { isSuperseded: "" }, // Remove a flag
+                        $set: { recorrenciaEncerradaEm: inicioDoMes },
+                    }
                 );
             }
+        }
+
+        // Réplica que o usuário tinha editado para "não recorrente" (mantém o vínculo com o modelo): excluir
+        // só ela não encerra a série, mas o mês precisa ser pulado, senão a cobrança original seria gerada de novo.
+        if (!transaction.isRecurrent && transaction.replicatedFromId) {
+            const inicioDoMes = new Date(Date.UTC(transaction.date.getUTCFullYear(), transaction.date.getUTCMonth(), 1));
+            await transactionsCollection.updateOne(
+                { _id: transaction.replicatedFromId },
+                { $addToSet: { mesesIgnorados: inicioDoMes } }
+            );
         }
 
         // 3. Deleta a transação atual
