@@ -306,6 +306,10 @@
                 class="py-2 px-6 rounded-lg text-sm font-bold transition-all duration-300">
                 🙋 Individual
             </button>
+            <button id="btn-tab-stats" onclick="switchTab('stats')"
+                class="py-2 px-6 rounded-lg text-sm font-bold transition-all duration-300 ml-2">
+                📊 Estatísticas
+            </button>
         </div>
         <button id="btn-theme-toggle" onclick="toggleTheme()" title="Alternar tema claro/escuro"
             class="w-10 h-10 flex items-center justify-center bg-white rounded-xl shadow-sm border border-gray-200 text-lg">
@@ -702,6 +706,76 @@
             </form>
         </div>
     </div>
+    <div id="tab-stats" class="hidden container mx-auto p-4 md:p-8">
+        <header class="text-center mb-6">
+            <h1 class="text-2xl font-extrabold text-gray-900 mb-1">📊 Estatísticas</h1>
+            <p class="text-gray-600 text-sm">Como o dinheiro entra e sai, mês a mês</p>
+        </header>
+
+        <div class="flex items-center justify-center gap-2 mb-6">
+            <label for="stats-periodo" class="text-xs font-bold text-gray-500 uppercase">Período</label>
+            <select id="stats-periodo" onchange="carregarEstatisticas()" class="border border-gray-200 rounded-lg p-2 text-sm bg-white">
+                <option value="6">Últimos 6 meses</option>
+                <option value="12" selected>Últimos 12 meses</option>
+                <option value="24">Últimos 24 meses</option>
+            </select>
+        </div>
+
+        <div id="stats-loading" class="text-center text-gray-500 py-10 hidden">Carregando estatísticas...</div>
+        <div id="stats-erro" class="text-center text-red-600 py-10 hidden"></div>
+
+        <div id="stats-conteudo" class="hidden space-y-6">
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div class="bg-white rounded-xl shadow border border-gray-100 p-4">
+                    <p class="text-[11px] font-bold text-gray-400 uppercase">Receita média / mês</p>
+                    <p id="stats-card-receita" class="text-lg font-extrabold text-green-600 mt-1">–</p>
+                </div>
+                <div class="bg-white rounded-xl shadow border border-gray-100 p-4">
+                    <p class="text-[11px] font-bold text-gray-400 uppercase">Despesa média / mês</p>
+                    <p id="stats-card-despesa" class="text-lg font-extrabold text-red-600 mt-1">–</p>
+                </div>
+                <div class="bg-white rounded-xl shadow border border-gray-100 p-4">
+                    <p class="text-[11px] font-bold text-gray-400 uppercase">Fatura média do cartão</p>
+                    <p id="stats-card-fatura" class="text-lg font-extrabold text-blue-600 mt-1">–</p>
+                </div>
+                <div class="bg-white rounded-xl shadow border border-gray-100 p-4">
+                    <p class="text-[11px] font-bold text-gray-400 uppercase">Saldo médio / mês</p>
+                    <p id="stats-card-saldo" class="text-lg font-extrabold text-gray-800 mt-1">–</p>
+                </div>
+            </div>
+
+            <div class="bg-white rounded-2xl shadow-xl border border-gray-100 p-4 md:p-6">
+                <h3 class="font-bold text-gray-700 mb-1">💵 Quanto ganhamos x quanto gastamos</h3>
+                <p class="text-xs text-gray-400 mb-3">Aba Geral: receitas e despesas de cada mês, e o saldo que sobrou.</p>
+                <div class="relative h-72"><canvas id="stats-chart-fluxo"></canvas></div>
+            </div>
+
+            <div class="bg-white rounded-2xl shadow-xl border border-gray-100 p-4 md:p-6">
+                <h3 class="font-bold text-gray-700 mb-1">💳 Evolução da fatura do cartão</h3>
+                <p class="text-xs text-gray-400 mb-3">Barras: despesa "Fatura Unique" da aba Geral. Linha: soma de tudo o que foi lançado na aba Individual no mês.</p>
+                <div class="relative h-72"><canvas id="stats-chart-cartao"></canvas></div>
+            </div>
+
+            <div class="bg-white rounded-2xl shadow-xl border border-gray-100 p-4 md:p-6">
+                <div class="flex items-center justify-between gap-3 flex-wrap mb-3">
+                    <div>
+                        <h3 class="font-bold text-gray-700">🏷️ No que mais gastamos</h3>
+                        <p class="text-xs text-gray-400">Aba Individual, por categoria, no mês escolhido.</p>
+                    </div>
+                    <select id="stats-mes-select" onchange="renderEstatisticasCategorias()" class="border border-gray-200 rounded-lg p-2 text-sm bg-white"></select>
+                </div>
+                <div class="relative" id="stats-cat-wrap"><canvas id="stats-chart-cat"></canvas></div>
+                <div id="stats-cat-resumo" class="mt-4 text-sm"></div>
+            </div>
+
+            <div class="bg-white rounded-2xl shadow-xl border border-gray-100 p-4 md:p-6">
+                <h3 class="font-bold text-gray-700 mb-1">📈 Categorias ao longo dos meses</h3>
+                <p class="text-xs text-gray-400 mb-3">As 6 categorias que mais pesaram no período; o resto fica em "Demais".</p>
+                <div class="relative h-80"><canvas id="stats-chart-evolucao"></canvas></div>
+            </div>
+        </div>
+    </div>
+
     <div id="tab-main">
         <div class="container mx-auto p-4 md:p-8">
             <header class="text-center mb-8">

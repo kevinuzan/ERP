@@ -704,6 +704,100 @@ app.get('/api/budget-status', async (req, res) => {
     }
 });
 
+// --- ESTATÍSTICAS (aba 📊) ---
+// Série mês a mês dos últimos N meses (padrão 12), terminando no mês de referência atual:
+//  - Geral: receitas, despesas e saldo do mês; valor da despesa "Fatura Unique" (a conta do cartão).
+//  - Individual: total gasto e quebra por categoria e por dono (pelo mês de REFERÊNCIA da fatura).
+// Meses ainda sem recorrências geradas são gerados aqui (igual a abrir o mês na aba Geral).
+function mesesAnteriores(anoFim, mesFim, quantidade) {
+    const lista = [];
+    for (let i = quantidade - 1; i >= 0; i--) {
+        const idx = anoFim * 12 + (mesFim - 1) - i;
+        lista.push({ ano: Math.floor(idx / 12), mes: (idx % 12) + 1 });
+    }
+    return lista;
+}
+
+app.get('/api/estatisticas', async (req, res) => {
+    if (!transactionsCollection || !individualCollection) {
+        return res.status(503).json({ error: "Servidor indisponível: Conexão DB falhou." });
+    }
+    try {
+        const quantidade = Math.min(24, Math.max(3, parseInt(req.query.meses) || 12));
+        const hoje = hojeEmSaoPaulo();
+        const refHoje = await calcularReferencia(new Date(Date.UTC(hoje.getUTCFullYear(), hoje.getUTCMonth(), hoje.getUTCDate())));
+        const anoFim = parseInt(req.query.ano) > 2000 ? parseInt(req.query.ano) : refHoje.anoReferencia;
+        const mesFim = parseInt(req.query.mes) >= 1 && parseInt(req.query.mes) <= 12 ? parseInt(req.query.mes) : refHoje.mesReferencia;
+        const lista = mesesAnteriores(anoFim, mesFim, quantidade);
+
+        // Garante as recorrências dos meses até hoje (não gera meses futuros além do mês final pedido).
+        for (const { ano, mes } of lista) {
+            await replicateRecurringTransactions(ano, mes);
+        }
+
+        const inicio = new Date(Date.UTC(lista[0].ano, lista[0].mes - 1, 1));
+        const fim = new Date(Date.UTC(anoFim, mesFim, 1));
+
+        const geral = await transactionsCollection.aggregate([
+            { $match: { date: { $gte: inicio, $lt: fim } } },
+            {
+                $group: {
+                    _id: {
+                        ano: { $year: '$date' },
+                        mes: { $month: '$date' },
+                        type: '$type',
+                        fatura: { $regexMatch: { input: { $ifNull: ['$description', ''] }, regex: `^\\s*${DESCRICAO_FATURA_UNIQUE}\\s*$`, options: 'i' } },
+                    },
+                    total: { $sum: '$value' },
+                },
+            },
+        ]).toArray();
+
+        const filtroInd = { $or: lista.map(({ ano, mes }) => ({ anoReferencia: ano, mesReferencia: mes })) };
+        const individual = await individualCollection.aggregate([
+            { $match: filtroInd },
+            { $group: { _id: { ano: '$anoReferencia', mes: '$mesReferencia', categoria: '$category', dono: '$owner' }, total: { $sum: '$value' } } },
+        ]).toArray();
+
+        const chave = (a, m) => `${a}-${String(m).padStart(2, '0')}`;
+        const meses = lista.map(({ ano, mes }) => ({
+            chave: chave(ano, mes), ano, mes,
+            receitas: 0, despesas: 0, saldo: 0, fatura: 0,
+            individual: 0, porCategoria: {}, porDono: {},
+        }));
+        const porChave = Object.fromEntries(meses.map(m => [m.chave, m]));
+
+        for (const g of geral) {
+            const m = porChave[chave(g._id.ano, g._id.mes)];
+            if (!m) continue;
+            if (g._id.type === 'RECEITA') m.receitas += g.total;
+            else if (g._id.type === 'DESPESA') {
+                m.despesas += g.total;
+                if (g._id.fatura) m.fatura += g.total;
+            }
+        }
+        for (const i of individual) {
+            const m = porChave[chave(i._id.ano, i._id.mes)];
+            if (!m) continue;
+            const cat = i._id.categoria || 'Outros';
+            m.individual += i.total;
+            m.porCategoria[cat] = (m.porCategoria[cat] || 0) + i.total;
+            m.porDono[i._id.dono || '—'] = (m.porDono[i._id.dono || '—'] || 0) + i.total;
+        }
+        const r2 = (n) => Math.round(n * 100) / 100;
+        for (const m of meses) {
+            m.saldo = r2(m.receitas - m.despesas);
+            m.receitas = r2(m.receitas); m.despesas = r2(m.despesas); m.fatura = r2(m.fatura); m.individual = r2(m.individual);
+            for (const k of Object.keys(m.porCategoria)) m.porCategoria[k] = r2(m.porCategoria[k]);
+            for (const k of Object.keys(m.porDono)) m.porDono[k] = r2(m.porDono[k]);
+        }
+        res.json({ meses, mesAtual: chave(anoFim, mesFim) });
+    } catch (error) {
+        console.error("Erro ao gerar estatísticas:", error);
+        res.status(500).json({ error: "Erro ao gerar estatísticas." });
+    }
+});
+
 // --- AVISO PUSH DO ORÇAMENTO (a cada compra do Santander registrada ou cancelada) ---
 const LIMIARES_ORCAMENTO = [30, 50, 80, 100];
 const fmtBRL = n => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(n);

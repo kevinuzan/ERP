@@ -870,16 +870,224 @@ function renderizarGraficoConsorcio(labels, dataLucro) {
 }
 
 
+/* ==========================================================
+   ABA ESTATÍSTICAS
+   ========================================================== */
+const MESES_CURTOS = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+const CORES_STATS = ['#3b82f6', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316', '#64748b', '#84cc16'];
+let statsDados = null;
+const statsCharts = {};
+
+function rotuloMesCurto(m) {
+    return `${MESES_CURTOS[m.mes - 1]}/${String(m.ano).slice(2)}`;
+}
+
+function destruirGraficoStats(nome) {
+    if (statsCharts[nome]) {
+        statsCharts[nome].destroy();
+        delete statsCharts[nome];
+    }
+}
+
+async function carregarEstatisticas() {
+    const loading = document.getElementById('stats-loading');
+    const erro = document.getElementById('stats-erro');
+    const conteudo = document.getElementById('stats-conteudo');
+    const meses = document.getElementById('stats-periodo').value;
+    loading.classList.remove('hidden');
+    erro.classList.add('hidden');
+    try {
+        const resp = await fetch(`/api/estatisticas?meses=${encodeURIComponent(meses)}`);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        statsDados = await resp.json();
+        conteudo.classList.remove('hidden');
+        renderEstatisticas();
+    } catch (e) {
+        console.error('Erro ao carregar estatísticas:', e);
+        conteudo.classList.add('hidden');
+        erro.textContent = 'Não consegui carregar as estatísticas agora. Tente de novo em instantes.';
+        erro.classList.remove('hidden');
+    } finally {
+        loading.classList.add('hidden');
+    }
+}
+
+function renderEstatisticas() {
+    if (!statsDados || typeof Chart === 'undefined') return;
+    aplicarTemaNosGraficos();
+    const meses = statsDados.meses;
+    const escuro = document.documentElement.classList.contains('dark');
+    const fmtEixo = (v) => 'R$ ' + (Math.abs(v) >= 1000 ? (v / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + ' mil' : v);
+    const tooltipMoeda = { callbacks: { label: (c) => `${c.dataset.label}: ${formatCurrency(c.parsed.y ?? c.parsed.x)}` } };
+    const labels = meses.map(rotuloMesCurto);
+
+    // Só considera nas médias os meses que já têm algum movimento (evita puxar a média pra baixo com meses vazios)
+    const comMovimento = meses.filter(m => m.receitas > 0 || m.despesas > 0);
+    const media = (lista, campo) => lista.length ? lista.reduce((s, m) => s + m[campo], 0) / lista.length : 0;
+    const comFatura = meses.filter(m => m.fatura > 0);
+    const saldoMedio = media(comMovimento, 'saldo');
+    document.getElementById('stats-card-receita').textContent = formatCurrency(media(comMovimento, 'receitas'));
+    document.getElementById('stats-card-despesa').textContent = formatCurrency(media(comMovimento, 'despesas'));
+    document.getElementById('stats-card-fatura').textContent = formatCurrency(media(comFatura, 'fatura'));
+    const cardSaldo = document.getElementById('stats-card-saldo');
+    cardSaldo.textContent = formatCurrency(saldoMedio);
+    cardSaldo.classList.toggle('text-red-600', saldoMedio < 0);
+    cardSaldo.classList.toggle('text-green-600', saldoMedio >= 0);
+
+    // 1) Receitas x despesas (barras) + saldo (linha)
+    destruirGraficoStats('fluxo');
+    statsCharts.fluxo = new Chart(document.getElementById('stats-chart-fluxo'), {
+        type: 'bar',
+        data: {
+            labels,
+            datasets: [
+                { type: 'bar', label: 'Receitas', data: meses.map(m => m.receitas), backgroundColor: '#10b981', borderRadius: 4 },
+                { type: 'bar', label: 'Despesas', data: meses.map(m => m.despesas), backgroundColor: '#ef4444', borderRadius: 4 },
+                { type: 'line', label: 'Saldo', data: meses.map(m => m.saldo), borderColor: '#3b82f6', backgroundColor: '#3b82f6', tension: 0.3, pointRadius: 3 },
+            ],
+        },
+        options: {
+            responsive: true, maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
+            plugins: { tooltip: tooltipMoeda },
+            scales: { y: { ticks: { callback: fmtEixo } } },
+        },
+    });
+
+    // 2) Fatura do cartão (Fatura Unique) x total lançado no Individual
+    destruirGraficoStats('cartao');
+    statsCharts.cartao = new Chart(document.getElementById('stats-chart-cartao'), {
+        type: 'bar',
+        data: {
+            labels,
+            datasets: [
+                { type: 'bar', label: 'Fatura Unique (Geral)', data: meses.map(m => m.fatura), backgroundColor: '#3b82f6', borderRadius: 4 },
+                { type: 'line', label: 'Lançado no Individual', data: meses.map(m => m.individual), borderColor: '#f59e0b', backgroundColor: '#f59e0b', tension: 0.3, pointRadius: 3 },
+            ],
+        },
+        options: {
+            responsive: true, maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
+            plugins: { tooltip: tooltipMoeda },
+            scales: { y: { beginAtZero: true, ticks: { callback: fmtEixo } } },
+        },
+    });
+
+    // 3) Seletor de mês das categorias
+    const select = document.getElementById('stats-mes-select');
+    const anterior = select.value;
+    select.innerHTML = '';
+    [...meses].reverse().forEach(m => {
+        const opt = document.createElement('option');
+        opt.value = m.chave;
+        opt.textContent = `${MESES_PDF[m.mes - 1]} de ${m.ano}`;
+        select.appendChild(opt);
+    });
+    select.value = [...select.options].some(o => o.value === anterior) ? anterior : statsDados.mesAtual;
+    if (!select.value && select.options.length) select.selectedIndex = 0;
+    renderEstatisticasCategorias();
+
+    // 4) Evolução por categoria (barras empilhadas, top 6 + Demais)
+    const totaisCat = {};
+    meses.forEach(m => Object.entries(m.porCategoria).forEach(([c, v]) => { totaisCat[c] = (totaisCat[c] || 0) + v; }));
+    const top = Object.entries(totaisCat).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([c]) => c);
+    const datasets = top.map((cat, i) => ({
+        label: cat,
+        data: meses.map(m => m.porCategoria[cat] || 0),
+        backgroundColor: CORES_STATS[i % CORES_STATS.length],
+    }));
+    const demais = meses.map(m => Object.entries(m.porCategoria).filter(([c]) => !top.includes(c)).reduce((s, [, v]) => s + v, 0));
+    if (demais.some(v => v > 0)) datasets.push({ label: 'Demais', data: demais, backgroundColor: escuro ? '#475569' : '#cbd5e1' });
+    destruirGraficoStats('evolucao');
+    statsCharts.evolucao = new Chart(document.getElementById('stats-chart-evolucao'), {
+        type: 'bar',
+        data: { labels, datasets },
+        options: {
+            responsive: true, maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
+            plugins: { tooltip: tooltipMoeda },
+            scales: { x: { stacked: true }, y: { stacked: true, ticks: { callback: fmtEixo } } },
+        },
+    });
+}
+
+// Barras horizontais com as categorias do mês escolhido + lista com valor e %
+function renderEstatisticasCategorias() {
+    if (!statsDados || typeof Chart === 'undefined') return;
+    const chave = document.getElementById('stats-mes-select').value;
+    const mes = statsDados.meses.find(m => m.chave === chave);
+    const wrap = document.getElementById('stats-cat-wrap');
+    const resumo = document.getElementById('stats-cat-resumo');
+    destruirGraficoStats('cat');
+    if (!mes) { wrap.innerHTML = '<canvas id="stats-chart-cat"></canvas>'; resumo.innerHTML = ''; return; }
+
+    const itens = Object.entries(mes.porCategoria).sort((a, b) => b[1] - a[1]);
+    const total = itens.reduce((s, [, v]) => s + v, 0);
+    if (itens.length === 0) {
+        wrap.style.height = '';
+        wrap.innerHTML = '<p class="text-center text-gray-500 py-6">Nenhum gasto lançado na aba Individual neste mês.</p><canvas id="stats-chart-cat" class="hidden"></canvas>';
+        resumo.innerHTML = '';
+        return;
+    }
+    wrap.innerHTML = '<canvas id="stats-chart-cat"></canvas>';
+    wrap.style.height = `${Math.max(180, itens.length * 34 + 40)}px`;
+    statsCharts.cat = new Chart(document.getElementById('stats-chart-cat'), {
+        type: 'bar',
+        data: {
+            labels: itens.map(([c]) => c),
+            datasets: [{ label: 'Gasto', data: itens.map(([, v]) => v), backgroundColor: itens.map((_, i) => CORES_STATS[i % CORES_STATS.length]), borderRadius: 4 }],
+        },
+        options: {
+            indexAxis: 'y',
+            responsive: true, maintainAspectRatio: false,
+            plugins: {
+                legend: { display: false },
+                tooltip: { callbacks: { label: (c) => `${formatCurrency(c.parsed.x)} (${(c.parsed.x / total * 100).toFixed(1).replace('.', ',')}%)` } },
+            },
+            scales: { x: { ticks: { callback: (v) => 'R$ ' + v } } },
+        },
+    });
+
+    const donos = Object.entries(mes.porDono).sort((a, b) => b[1] - a[1])
+        .map(([d, v]) => `<span class="inline-block mr-4"><b>${d}:</b> ${formatCurrency(v)}</span>`).join('');
+    const [catTop, valTop] = itens[0];
+    resumo.innerHTML = `
+        <p class="mb-2">Total do mês: <b>${formatCurrency(total)}</b>. A categoria que mais pesou foi <b>${catTop}</b>, com ${formatCurrency(valTop)} (${(valTop / total * 100).toFixed(1).replace('.', ',')}%).</p>
+        <p class="text-gray-500">${donos}</p>`;
+}
+
 function switchTab(tab) {
     const mainTab = document.getElementById('tab-main');
     const indTab = document.getElementById('tab-individual');
     const btnMain = document.getElementById('btn-tab-main');
     const btnInd = document.getElementById('btn-tab-individual');
+    const statsTab = document.getElementById('tab-stats');
+    const btnStats = document.getElementById('btn-tab-stats');
 
     // Classes para o botão ATIVO
     const activeClasses = ['bg-blue-600', 'text-white', 'shadow-md'];
     // Classes para o botão INATIVO
     const inactiveClasses = ['text-gray-500', 'hover:bg-gray-100'];
+
+    // Aba Estatísticas: esconde as outras duas e cuida só dela.
+    if (tab === 'stats') {
+        mainTab.classList.add('hidden');
+        indTab.classList.add('hidden');
+        statsTab.classList.remove('hidden');
+        btnStats.classList.add(...activeClasses);
+        btnStats.classList.remove(...inactiveClasses);
+        for (const b of [btnMain, btnInd]) {
+            b.classList.add(...inactiveClasses);
+            b.classList.remove(...activeClasses);
+        }
+        carregarEstatisticas();
+        return;
+    }
+    if (statsTab) statsTab.classList.add('hidden');
+    if (btnStats) {
+        btnStats.classList.add(...inactiveClasses);
+        btnStats.classList.remove(...activeClasses);
+    }
 
     if (tab === 'individual') {
         // Exibir conteúdo
@@ -932,6 +1140,11 @@ function toggleTheme() {
     // classe "dark" no HTML não redesenha isso sozinho — precisa recriar o gráfico visível
     // pra legenda não continuar com a cor do tema anterior.
     aplicarTemaNosGraficos();
+    const abaStats = document.getElementById('tab-stats');
+    if (abaStats && !abaStats.classList.contains('hidden')) {
+        renderEstatisticas();
+        return;
+    }
     const abaIndividualAtiva = !document.getElementById('tab-individual').classList.contains('hidden');
     if (abaIndividualAtiva) {
         if (typeof renderIndividualTable === 'function') renderIndividualTable();
